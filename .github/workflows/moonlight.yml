@@ -1,0 +1,1602 @@
+# Unofficial Moonlight Wii U v1.6 reconnect patch. GPL-3.0-or-later.
+# Save this one file as .github/workflows/moonlight.yml in a new GitHub repo.
+# It uses only public upstream code plus the readable changes below.
+name: Build Moonlight Reconnect
+'on':
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/moonlight.yml
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Fetch Moonlight Wii U v1.6 and its pinned dependencies
+        run: |
+          set -eu
+          git init -q app
+          cd app
+          git fetch --depth=1 https://github.com/GaryOderNichts/moonlight-wiiu.git refs/tags/wiiu-v1.6
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = a15839b0c538e0f26ca42da5d0e2d1ddd5693732
+          git submodule update --init --recursive
+          test "$(git -C third_party/moonlight-common-c rev-parse HEAD)" = 046c231b337e6567f06ace231c9c9e790d549ad7
+          test "$(git -C third_party/moonlight-common-c/enet rev-parse HEAD)" = 0032f5e750bda820fb90b25f99af65fc07ca978a
+      - name: Apply source changes 1 of 4
+        working-directory: app
+        run: |
+          # Preserve trailing spaces in the original source when pasting into an editor.
+          sed 's/@EOL@$//' <<'END_RECONNECT_PATCH' | git apply --ignore-space-change -
+          diff --git a/Makefile b/Makefile
+          index 696783a..d33917e 100644
+          --- a/Makefile
+          +++ b/Makefile
+          @@ -13,9 +13,9 @@ TOPDIR ?= $(CURDIR)
+           # APP_SHORTNAME sets the short name of the application
+           # APP_AUTHOR sets the author of the application
+           #-------------------------------------------------------------------------------
+          -APP_NAME	:= Moonlight
+          -APP_SHORTNAME	:= Moonlight
+          -APP_AUTHOR	:= GaryOderNichts
+          +APP_NAME	:= Moonlight Reconnect
+          +APP_SHORTNAME	:= Moonlight Reconnect
+          +APP_AUTHOR	:= GaryOderNichts (unofficial mod)
+           @EOL@
+           include $(DEVKITPRO)/wut/share/wut_rules
+           @EOL@
+          diff --git a/build-output.sh b/build-output.sh
+          new file mode 100755
+          index 0000000..2086b31
+          --- /dev/null
+          +++ b/build-output.sh
+          @@ -0,0 +1,15 @@
+          +#!/bin/sh
+          +# Run inside the upstream Moonlight build image with /project mounted read-only.
+          +set -eu
+          +work=$(mktemp -d)
+          +trap 'rm -rf "$work"' EXIT
+          +cd "$work"
+          +cp -R /project/. .
+          +make -j2
+          +test -s moonlight.rpx
+          +test -s moonlight.wuhb
+          +dir=/output/wiiu/apps/moonlight-reconnect
+          +mkdir -p "$dir" /output/alternative-rpx
+          +cp moonlight.rpx /output/alternative-rpx/moonlight-reconnect.rpx
+          +cp moonlight.wuhb "$dir/moonlight-reconnect.wuhb"
+          +echo "Built moonlight-reconnect.wuhb"
+          diff --git a/libgamestream/client.c b/libgamestream/client.c
+          index a62c2d9..c929fea 100644
+          --- a/libgamestream/client.c
+          +++ b/libgamestream/client.c
+          @@ -64,6 +64,23 @@ static bool construct_url(GS_CLIENT, char *url, size_t ulen, bool secure, const
+           @EOL@
+           static bool append_param(char *url, size_t ulen, const char *param, const char *value_fmt, ...);
+           @EOL@
+          +void gs_clear_status(PSERVER_DATA server) {
+          +    free((void *)server->uuid);
+          +    free((void *)server->mac);
+          +    free((void *)server->hostname);
+          +    free((void *)server->gpuType);
+          +    free((void *)server->gsVersion);
+          +    free((void *)server->serverInfo.serverInfoAppVersion);
+          +    free((void *)server->serverInfo.serverInfoGfeVersion);
+          +    free((void *)server->serverInfo.rtspSessionUrl);
+          +    while (server->modes) {
+          +        PDISPLAY_MODE next = server->modes->next;
+          +        free(server->modes);
+          +        server->modes = next;
+          +    }
+          +    memset(server, 0, sizeof(*server));
+          +}
+          +
+           static int load_server_status(GS_CLIENT hnd, PSERVER_DATA server) {
+               int ret;
+               char url[4096];
+          @@ -198,6 +215,13 @@ static int load_server_status(GS_CLIENT hnd, PSERVER_DATA server) {
+                       free(serverCodecModeSupportText);
+                   }
+           @EOL@
+          +        if (ret != GS_OK) {
+          +            const char *address = server->serverInfo.address;
+          +            bool unsupported = server->unsupported;
+          +            gs_clear_status(server);
+          +            server->serverInfo.address = address;
+          +            server->unsupported = unsupported;
+          +        }
+                   i++;
+               } while (ret != GS_OK && i < 2);
+           @EOL@
+          @@ -628,7 +652,7 @@ int gs_applist(GS_CLIENT hnd, const SERVER_DATA *server, PAPP_LIST *list) {
+           }
+           @EOL@
+           int gs_start_app(GS_CLIENT hnd, PSERVER_DATA server, STREAM_CONFIGURATION *config, int appId, bool is_gfe, bool sops,
+          -                 bool localaudio, int gamepad_mask) {
+          +                 bool localaudio, int gamepad_mask, bool retry) {
+               int ret = GS_OK;
+               char *result = NULL;
+               HTTP_DATA *data = NULL;
+          @@ -677,7 +701,9 @@ int gs_start_app(GS_CLIENT hnd, PSERVER_DATA server, STREAM_CONFIGURATION *confi
+               data = http_data_alloc();
+               bool resume = server->currentGame == 0;
+           @EOL@
+          -    if (resume) {
+          +    if (retry) {
+          +        gs_set_timeout(hnd, 5);
+          +    } else if (resume) {
+                   gs_set_timeout(hnd, 30);
+               } else {
+                   gs_set_timeout(hnd, 120);
+          @@ -719,7 +745,7 @@ int gs_start_app(GS_CLIENT hnd, PSERVER_DATA server, STREAM_CONFIGURATION *confi
+                   goto cleanup;
+               }
+           @EOL@
+          -    if ((ret = xml_status(data->memory, data->size) != GS_OK)) {
+          +    if ((ret = xml_status(data->memory, data->size)) != GS_OK) {
+                   goto cleanup;
+               }
+               if ((ret = xml_search_ex(data->memory, data->size, "gamesession", true, &result)) != GS_OK &&
+          @@ -732,7 +758,10 @@ int gs_start_app(GS_CLIENT hnd, PSERVER_DATA server, STREAM_CONFIGURATION *confi
+                   goto cleanup;
+               }
+           @EOL@
+          +    free(result);
+          +    result = NULL;
+               if (xml_search_ex(data->memory, data->size, "sessionUrl0", true, &result) == GS_OK) {
+          +        free((void *)server->serverInfo.rtspSessionUrl);
+                   server->serverInfo.rtspSessionUrl = result;
+                   result = NULL;
+               }
+          @@ -747,6 +776,7 @@ int gs_start_app(GS_CLIENT hnd, PSERVER_DATA server, STREAM_CONFIGURATION *confi
+               }
+           @EOL@
+               mbedtls_ctr_drbg_free(&ctr_drbg);
+          +    mbedtls_entropy_free(&entropy);
+               return ret;
+           }
+           @EOL@
+          @@ -849,6 +879,7 @@ void gs_set_timeout(GS_CLIENT hnd, int timeout_secs) {
+           }
+           @EOL@
+           int gs_get_status(GS_CLIENT hnd, PSERVER_DATA server, const char *address, bool unsupported) {
+          +    gs_clear_status(server);
+               LiInitializeServerInformation(&server->serverInfo);
+               server->serverInfo.address = address;
+               server->unsupported = unsupported;
+          diff --git a/libgamestream/client.h b/libgamestream/client.h
+          index 1b047a3..82d0703 100644
+          --- a/libgamestream/client.h
+          +++ b/libgamestream/client.h
+          @@ -52,13 +52,14 @@ GS_CLIENT gs_new(const char *keydir);
+           int gs_conf_init(const char *keydir);
+           @EOL@
+           void gs_destroy(GS_CLIENT hnd);
+          +void gs_clear_status(PSERVER_DATA server);
+           @EOL@
+           void gs_set_timeout(GS_CLIENT hnd, int timeout_secs);
+           @EOL@
+           int gs_get_status(GS_CLIENT hnd, PSERVER_DATA server, const char *address, bool unsupported);
+           @EOL@
+           int gs_start_app(GS_CLIENT hnd, PSERVER_DATA server, PSTREAM_CONFIGURATION config, int appId, bool is_gfe, bool sops,
+          -                 bool localaudio, int gamepad_mask);
+          +                 bool localaudio, int gamepad_mask, bool retry);
+           @EOL@
+           int gs_applist(GS_CLIENT hnd, const SERVER_DATA *server, PAPP_LIST *app_list);
+           @EOL@
+          diff --git a/libgamestream/xml.c b/libgamestream/xml.c
+          index 345202a..961d0a5 100644
+          --- a/libgamestream/xml.c
+          +++ b/libgamestream/xml.c
+          @@ -195,6 +195,7 @@ void end_applist_element(void *userData, const char *name) {
+                       search->memory = NULL;
+                   } else if (strcmp("AppTitle", name) == 0) {
+                       list->name = search->memory;
+          +            search->memory = NULL;
+                   } else if (strcmp("IsHdrSupported", name) == 0) {
+                       list->hdr = (int) strtol(search->memory, NULL, 10);
+                       free(search->memory);
+          diff --git a/src/_connection.c b/src/_connection.c
+          index 16ed63c..4203204 100644
+          --- a/src/_connection.c
+          +++ b/src/_connection.c
+          @@ -36,7 +36,12 @@ ConnListenerRumbleTriggers rumble_triggers_handler = NULL;
+           ConnListenerSetMotionEventState set_motion_event_state_handler = NULL;
+           ConnListenerSetControllerLED set_controller_led_handler = NULL;
+           @EOL@
+          +// Only the main thread formats errors or changes the UI state.
+           static void connection_terminated(int errorCode) {
+          +  session_terminated(errorCode);
+          +}
+          +
+          +void describe_termination(int errorCode) {
+             switch (errorCode) {
+             case ML_ERROR_GRACEFUL_TERMINATION:
+               printf("Connection has been terminated gracefully.\n");
+          @@ -82,15 +87,6 @@ static void connection_terminated(int errorCode) {
+               break;
+             }
+           @EOL@
+          -#ifndef __WIIU__
+          -  #ifdef HAVE_SDL
+          -      SDL_Event event;
+          -      event.type = SDL_QUIT;
+          -      SDL_PushEvent(&event);
+          -  #endif
+          -#else
+          -  state = STATE_STOP_STREAM;
+          -#endif
+           }
+           @EOL@
+           static void connection_log_message(const char* format, ...) {
+          diff --git a/src/main.c b/src/main.c
+          index 740a206..180d5d9 100644
+          --- a/src/main.c
+          +++ b/src/main.c
+          @@ -18,7 +18,7 @@
+            */
+           @EOL@
+           #include "connection.h"
+          -#include "config.h"
+          +#include "recovery.h"
+           @EOL@
+           #include <Limelight.h>
+           @EOL@
+          @@ -58,68 +58,6 @@ char message_buffer[1024] = "\0";
+           @EOL@
+           int autostream = 0;
+           @EOL@
+          -static int get_app_id(GS_CLIENT client, PSERVER_DATA server, const char *name) {
+          -  PAPP_LIST list = NULL;
+          -  if (gs_applist(client, server, &list) != GS_OK) {
+          -    fprintf(stderr, "Can't get app list\n");
+          -    return -1;
+          -  }
+          -
+          -  while (list != NULL) {
+          -    if (strcmp(list->name, name) == 0)
+          -      return list->id;
+          -
+          -    list = list->next;
+          -  }
+          -  return -1;
+          -}
+          -
+          -static int stream(GS_CLIENT client, PSERVER_DATA server, PCONFIGURATION config) {
+          -  int appId = get_app_id(client, server, config->app);
+          -  if (appId<0) {
+          -    fprintf(stderr, "Can't find app %s\n", config->app);
+          -    sprintf(message_buffer, "Can't find app %s\n", config->app);
+          -    is_error = 1;
+          -    return -1;
+          -  }
+          -
+          -  int gamepads = wiiu_input_num_controllers();
+          -  int gamepad_mask = 0;
+          -  for (int i = 0; i < gamepads; i++)
+          -    gamepad_mask = (gamepad_mask << 1) + 1;
+          -
+          -  int ret = gs_start_app(client, server, &config->stream, appId, server->isGfe, config->sops, config->localaudio, gamepad_mask);
+          -  if (ret < 0) {
+          -    if (ret == GS_NOT_SUPPORTED_4K)
+          -      fprintf(stderr, "Server doesn't support 4K\n");
+          -    else if (ret == GS_NOT_SUPPORTED_MODE)
+          -      fprintf(stderr, "Server doesn't support %dx%d (%d fps) or remove --nounsupported option\n", config->stream.width, config->stream.height, config->stream.fps);
+          -    else if (ret == GS_NOT_SUPPORTED_SOPS_RESOLUTION)
+          -      fprintf(stderr, "Optimal Playable Settings isn't supported for the resolution %dx%d, use supported resolution or add --nosops option\n", config->stream.width, config->stream.height);
+          -    else if (ret == GS_ERROR)
+          -      fprintf(stderr, "Gamestream error: %s\n", gs_get_error_message());
+          -    else
+          -      fprintf(stderr, "Errorcode starting app: %d\n", ret);
+          -      @EOL@
+          -    sprintf(message_buffer, "Errorcode starting app: %d\n", ret);
+          -    is_error = 1;
+          -    return -1;
+          -  }
+          -
+          -
+          -  if (config->debug_level > 0) {
+          -    printf("Stream %d x %d, %d fps, %d kbps\n", config->stream.width, config->stream.height, config->stream.fps, config->stream.bitrate);
+          -  }
+          -
+          -  if (LiStartConnection(&server->serverInfo, &config->stream, &connection_callbacks, &decoder_callbacks_wiiu, &audio_callbacks_wiiu, NULL, 0, config->audio_device, 0) != 0) {
+          -    fprintf(stderr, "Failed to start connection\n");
+          -    sprintf(message_buffer, "Failed to start connection\n");
+          -    is_error = 1;
+          -    return -1;
+          -  }
+          -
+          -  return 0;
+          -}
+           @EOL@
+           int main(int argc, char* argv[]) {
+             wiiu_proc_init();
+          @@ -189,8 +127,11 @@ int main(int argc, char* argv[]) {
+               state = STATE_INVALID;
+             }
+           @EOL@
+          -  SERVER_DATA server;
+          -  while (wiiu_proc_running()) {
+          +  SERVER_DATA server = {0};
+          +  uint64_t last_video = 0, next_toast = 0, stable_since = 0;
+          +  unsigned attempts = 0;
+          +  bool running = true;
+          +  while (running && wiiu_proc_running()) {
+               switch (state) {
+                 case STATE_INVALID: {
+                   Font_Draw_TVDRC();
+          @@ -350,7 +291,10 @@ int main(int argc, char* argv[]) {
+                     // Wii U only supports H264
+                     config.stream.supportedVideoFormats = VIDEO_FORMAT_H264;
+           @EOL@
+          -          if (stream(client, &server, &config) == 0) {
+          +          attempts = 0;
+          +          if (session_begin(client, &server, &config)) {
+          +            last_video = stable_since = clock_ms();
+          +            next_toast = 0;
+                       wiiu_proc_set_home_enabled(0);
+                       start_input_thread();
+                       state = STATE_STREAMING;
+          @@ -367,26 +311,44 @@ int main(int argc, char* argv[]) {
+                   break;
+                 }
+                 case STATE_STREAMING: {
+          -        wiiu_stream_draw();
+          +        const uint64_t now = clock_ms();
+          +        if (session_stopped()) {
+          +          state = STATE_STOP_STREAM;
+          +        } else if (wiiu_stream_draw()) {
+          +          if (attempts && now - stable_since >= 10000) attempts = 0;
+          +          last_video = now;
+          +        } else if (now - last_video >= 2000 && now >= next_toast) {
+          +          // Idle desktops can send few frames. Never tear down on this timer.
+          +          Font_Buffering(TOAST_WAIT, (unsigned)(now / 150));
+          +          next_toast = now + 150;
+          +        }
+                   break;
+                 }
+                 case STATE_STOP_STREAM: {
+                   stop_input_thread();
+          -        LiStopConnection();
+          -
+          -        if (config.quitappafter) {
+          -          if (config.debug_level > 0)
+          -            printf("Sending app quit request ...\n");
+          -          gs_quit_app(client, &server);
+          +        int result = session_finish(client, &server, &config, &attempts);
+          +        if (result == SESSION_RESUMED) {
+          +          last_video = stable_since = clock_ms();
+          +          next_toast = 0;
+          +          start_input_thread();
+          +          state = STATE_STREAMING;
+          +        } else {
+          +          wiiu_proc_set_home_enabled(1);
+          +          state = STATE_DISCONNECTED;
+          +          if (result == SESSION_EXIT) running = false;
+                   }
+          -
+          -        wiiu_proc_set_home_enabled(1);
+          -        state = STATE_DISCONNECTED;
+                   break;
+                 }
+               }
+             }
+           @EOL@
+          +  if (state == STATE_STREAMING || state == STATE_STOP_STREAM) {
+          +    stop_input_thread();
+          +    session_close();
+          +  }
+          +  gs_clear_status(&server);
+          +  if (client) gs_destroy(client);
+          +
+             Font_Deinit();
+           @EOL@
+             wiiu_stream_fini();
+          END_RECONNECT_PATCH
+      - name: Apply source changes 2 of 4
+        working-directory: app
+        run: |
+          # Preserve trailing spaces in the original source when pasting into an editor.
+          sed 's/@EOL@$//' <<'END_RECONNECT_PATCH' | git apply --ignore-space-change -
+          diff --git a/src/recovery.c b/src/recovery.c
+          new file mode 100644
+          index 0000000..be2f748
+          --- /dev/null
+          +++ b/src/recovery.c
+          @@ -0,0 +1,247 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Session management adapted from Moonlight Embedded main.c (Iwan Timmer).
+          +#include "recovery.h"
+          +#include "connection.h"
+          +#include "wiiu/wiiu.h"
+          +#include <coreinit/thread.h>
+          +#include <coreinit/time.h>
+          +#include <vpad/input.h>
+          +#include <limits.h>
+          +#include <malloc.h>
+          +#include <stdlib.h>
+          +#include <stdio.h>
+          +#include <string.h>
+          +#include <errors.h>
+          +
+          +// The input alarm, Moonlight callback, network worker and UI run separately.
+          +// Only the UI runs GX2 and reads buttons. Network ownership passes to a single
+          +// worker until it is joined, including all reads/writes of the server and client.
+          +#define LOAD(p) __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
+          +#define STORE(p, v) __atomic_store_n(&(p), (v), __ATOMIC_RELEASE)
+          +#define LIVE INT_MAX
+          +static int terminal = LIVE;
+          +static int manual, cancelled, starting;
+          +static int selected_app, gamepad_mask;
+          +static OSThread worker;
+          +
+          +typedef struct {
+          +  GS_CLIENT client;
+          +  PSERVER_DATA server;
+          +  PCONFIGURATION config;
+          +  unsigned attempts;
+          +  int last_error;
+          +} Retry;
+          +
+          +uint64_t clock_ms(void) {
+          +  return OSTicksToMilliseconds(OSGetSystemTime());
+          +}
+          +
+          +void session_terminated(int code) { STORE(terminal, code); }
+          +void session_manual_stop(void) { STORE(manual, 1); }
+          +bool session_stopped(void) { return LOAD(manual) || LOAD(terminal) != LIVE; }
+          +
+          +static bool recoverable(int code) {
+          +  return code == -1 || code == 5 || code == ML_ERROR_NO_VIDEO_TRAFFIC ||
+          +         code == ML_ERROR_NO_VIDEO_FRAME;
+          +}
+          +
+          +static int app_id(GS_CLIENT client, PSERVER_DATA server, const char *name) {
+          +  PAPP_LIST list = NULL;
+          +  if (gs_applist(client, server, &list) != GS_OK) return -1;
+          +  int id = -1;
+          +  while (list) {
+          +    PAPP_LIST next = list->next;
+          +    if (list->name && !strcmp(list->name, name)) id = list->id;
+          +    free(list->name);
+          +    free(list);
+          +    list = next;
+          +  }
+          +  return id;
+          +}
+          +
+          +void session_close(void) {
+          +  LiStopConnection();
+          +  // The decoder has released all textures. The UI still owns its colour buffers.
+          +  wiiu_stream_reset_queue();
+          +}
+          +
+          +static int connect_video(GS_CLIENT client, PSERVER_DATA server,
+          +                         PCONFIGURATION config, bool retry) {
+          +  STORE(terminal, LIVE);
+          +  int rc = gs_start_app(client, server, &config->stream, selected_app,
+          +                        server->isGfe, config->sops, config->localaudio,
+          +                        gamepad_mask, retry);
+          +  gs_set_timeout(client, 5);
+          +  if (rc != GS_OK || LOAD(cancelled)) return rc ? rc : GS_FAILED;
+          +
+          +  STORE(starting, 1);
+          +  if (!LOAD(cancelled)) {
+          +    rc = LiStartConnection(&server->serverInfo, &config->stream,
+          +                           &connection_callbacks, &decoder_callbacks_wiiu,
+          +                           &audio_callbacks_wiiu, NULL, 0, config->audio_device, 0);
+          +  } else {
+          +    rc = GS_FAILED;
+          +  }
+          +  STORE(starting, 0);
+          +  // A failed LiStartConnection already performs its own teardown.
+          +  if (rc != 0) wiiu_stream_reset_queue();
+          +  return rc;
+          +}
+          +
+          +bool session_begin(GS_CLIENT client, PSERVER_DATA server, PCONFIGURATION config) {
+          +  STORE(manual, 0);
+          +  STORE(cancelled, 0);
+          +  is_error = 0;
+          +  message_buffer[0] = 0;
+          +  selected_app = app_id(client, server, config->app);
+          +  if (selected_app < 0) {
+          +    snprintf(message_buffer, sizeof(message_buffer), "Can't find app %s", config->app);
+          +    is_error = 1;
+          +    return false;
+          +  }
+          +  gamepad_mask = (1 << wiiu_input_num_controllers()) - 1;
+          +  int rc = connect_video(client, server, config, false);
+          +  if (rc != 0) {
+          +    snprintf(message_buffer, sizeof(message_buffer), "Stream start failed (%d)", rc);
+          +    is_error = 1;
+          +    return false;
+          +  }
+          +  return true;
+          +}
+          +
+          +static void wait_until(uint64_t deadline) {
+          +  while (!LOAD(cancelled) && clock_ms() < deadline)
+          +    OSSleepTicks(OSMillisecondsToTicks(40));
+          +}
+          +
+          +enum { NO_PAIR = 2, APP_CHANGED, FATAL, EXHAUSTED };
+          +
+          +static int run_retry(int argc, const char **argv) {
+          +  (void)argc;
+          +  Retry *job = (Retry *)argv;
+          +  GS_CLIENT client = job->client;
+          +  PSERVER_DATA server = job->server;
+          +  PCONFIGURATION config = job->config;
+          +  session_close();
+          +  while (!LOAD(cancelled) && job->attempts < RETRY_LIMIT) {
+          +    wait_until(clock_ms() + RETRY_INTERVAL_MS);
+          +    if (LOAD(cancelled)) break;
+          +    job->attempts++;
+          +    gs_set_timeout(client, 3);
+          +    int rc = gs_get_status(client, server, config->address, config->unsupported);
+          +    gs_set_timeout(client, 5);
+          +    if (LOAD(cancelled)) break;
+          +    if (rc == GS_OUT_OF_MEMORY || rc == GS_UNSUPPORTED_VERSION) return FATAL;
+          +    if (rc != GS_OK) continue;
+          +    if (!server->paired) return NO_PAIR;
+          +    // Never resume a different application. If Sunshine is idle, only the
+          +    // Desktop entry can be launched again without restarting a closed game.
+          +    if (server->currentGame == 0) {
+          +      if (strcmp(config->app, "Desktop") != 0) return APP_CHANGED;
+          +      int id = app_id(client, server, config->app);
+          +      if (id < 0) continue;
+          +      if (id != selected_app) return APP_CHANGED;
+          +    } else if (server->currentGame != selected_app) return APP_CHANGED;
+          +    if (LOAD(cancelled)) break;
+          +    rc = connect_video(client, server, config, true);
+          +    if (rc != 0) {
+          +      int code = LOAD(terminal);
+          +      if (code != LIVE && !recoverable(code)) return FATAL;
+          +      continue;
+          +    }
+          +
+          +    // A successful handshake alone is not proof the video returned.
+          +    uint64_t deadline = clock_ms() + FRAME_WAIT_MS;
+          +    while (!LOAD(cancelled) && !session_stopped() && clock_ms() < deadline) {
+          +      if (wiiu_stream_has_frame()) return SESSION_RESUMED;
+          +      OSSleepTicks(OSMillisecondsToTicks(15));
+          +    }
+          +    int code = LOAD(terminal);
+          +    session_close();
+          +    if (code != LIVE && !recoverable(code)) return FATAL;
+          +    if (code != LIVE) job->last_error = code;
+          +  }
+          +  return EXHAUSTED;
+          +}
+          +
+          +static void cancel_retry(void) {
+          +  STORE(cancelled, 1);
+          +  // Interrupt is asynchronous. The worker remains the only owner of teardown.
+          +  if (LOAD(starting)) LiInterruptConnection();
+          +}
+          +
+          +int session_finish(GS_CLIENT client, PSERVER_DATA server, PCONFIGURATION config,
+          +                   unsigned *attempts) {
+          +  int code = LOAD(terminal);
+          +  if (LOAD(manual) || !recoverable(code) || *attempts >= RETRY_LIMIT) {
+          +    session_close();
+          +    if (LOAD(manual)) {
+          +      if (config->quitappafter) gs_quit_app(client, server);
+          +      is_error = 0;
+          +      strcpy(message_buffer, "Disconnected.");
+          +    } else {
+          +      describe_termination(code);
+          +    }
+          +    return SESSION_MENU;
+          +  }
+          +
+          +  Retry job = {client, server, config, *attempts, code};
+          +  const unsigned stack_size = 1024 * 1024;
+          +  uint8_t *stack = memalign(16, stack_size);
+          +  STORE(cancelled, 0);
+          +  Font_Buffering(TOAST_RETRY, 0);
+          +  if (!stack || !OSCreateThread(&worker, run_retry, 0, (char *)&job,
+          +                                stack + stack_size, stack_size, 0x10,
+          +                                OS_THREAD_ATTRIB_AFFINITY_ANY)) {
+          +    free(stack);
+          +    session_close();
+          +    is_error = 1;
+          +    strcpy(message_buffer, "Unable to start reconnect. Press A to try manually.");
+          +    return SESSION_MENU;
+          +  }
+          +  OSSetThreadName(&worker, "Reconnect");
+          +  OSResumeThread(&worker);
+          +
+          +  uint64_t next = clock_ms() + 150;
+          +  bool exiting = false;
+          +  unsigned phase = 1;
+          +  while (!OSIsThreadTerminated(&worker)) {
+          +    if (!wiiu_proc_running()) {
+          +      exiting = true;
+          +      cancel_retry();
+          +      break;
+          +    }
+          +    if (wiiu_input_buttons_triggered() & VPAD_BUTTON_B) {
+          +      cancel_retry();
+          +      next = 0;
+          +    }
+          +    uint64_t now = clock_ms();
+          +    if (now >= next) {
+          +      Font_Buffering(LOAD(cancelled) ? TOAST_CANCEL : TOAST_RETRY, phase++);
+          +      next = now + 150;
+          +    }
+          +    OSSleepTicks(OSMillisecondsToTicks(12));
+          +  }
+          +  int result = EXHAUSTED;
+          +  OSJoinThread(&worker, &result);
+          +  free(stack);
+          +  *attempts = job.attempts;
+          +  if (LOAD(cancelled)) {
+          +    if (result == SESSION_RESUMED) session_close();
+          +    is_error = 0;
+          +    strcpy(message_buffer, "Reconnect cancelled.");
+          +    return exiting ? SESSION_EXIT : SESSION_MENU;
+          +  }
+          +  if (result == SESSION_RESUMED) {
+          +    is_error = 0;
+          +    message_buffer[0] = 0;
+          +    return SESSION_RESUMED;
+          +  }
+          +  is_error = 1;
+          +  if (result == NO_PAIR) strcpy(message_buffer, "Host is no longer paired.");
+          +  else if (result == APP_CHANGED) strcpy(message_buffer, "The host application changed or closed.");
+          +  else if (result == FATAL && LOAD(terminal) != LIVE) describe_termination(LOAD(terminal));
+          +  else snprintf(message_buffer, sizeof(message_buffer),
+          +                "Reconnect stopped after %u tries (stream error %d).", *attempts, job.last_error);
+          +  return SESSION_MENU;
+          +}
+          diff --git a/src/recovery.h b/src/recovery.h
+          new file mode 100644
+          index 0000000..c7cc232
+          --- /dev/null
+          +++ b/src/recovery.h
+          @@ -0,0 +1,15 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +#pragma once
+          +
+          +#include "config.h"
+          +#include <client.h>
+          +#include <stdint.h>
+          +
+          +enum { SESSION_EXIT = -1, SESSION_MENU = 0, SESSION_RESUMED = 1 };
+          +enum { RETRY_LIMIT = 8, RETRY_INTERVAL_MS = 2000, FRAME_WAIT_MS = 10000 };
+          +uint64_t clock_ms(void);
+          +bool session_begin(GS_CLIENT client, PSERVER_DATA server, PCONFIGURATION config);
+          +void session_close(void);
+          +bool session_stopped(void);
+          +int session_finish(GS_CLIENT client, PSERVER_DATA server, PCONFIGURATION config,
+          +                   unsigned *attempts);
+          diff --git a/src/wiiu/decode.c b/src/wiiu/decode.c
+          index c64a8bb..648a62f 100644
+          --- a/src/wiiu/decode.c
+          +++ b/src/wiiu/decode.c
+          @@ -31,7 +31,7 @@ static char* decodebuffer;
+           @EOL@
+           static void frame_callback(H264DecodeOutput *output) { }
+           @EOL@
+          -static void createYUVTextures(GX2Texture* yPlane, GX2Texture* uvPlane, uint32_t width, uint32_t height)
+          +static bool createYUVTextures(GX2Texture* yPlane, GX2Texture* uvPlane, uint32_t width, uint32_t height)
+           {
+             memset(yPlane, 0, sizeof(GX2Texture));
+             memset(uvPlane, 0, sizeof(GX2Texture));
+          @@ -70,9 +70,24 @@ static void createYUVTextures(GX2Texture* yPlane, GX2Texture* uvPlane, uint32_t
+             GX2InitTextureRegs(uvPlane);
+           @EOL@
+             yPlane->surface.image = memalign(H264_MEM_ALIGNMENT, H264_FRAME_SIZE(H264_FRAME_PITCH(width), height));
+          +  if (!yPlane->surface.image) return false;
+             GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, yPlane->surface.image, H264_FRAME_SIZE(H264_FRAME_PITCH(width), height));
+           @EOL@
+             uvPlane->surface.image = yPlane->surface.image + yPlane->surface.imageSize;
+          +  return true;
+          +}
+          +
+          +static void release_buffers(void) {
+          +  free(decoder);
+          +  decoder = NULL;
+          +  free(decodebuffer);
+          +  decodebuffer = NULL;
+          +
+          +  for (int i = 0; i < NUM_BUFFERS; i++) {
+          +    free(textures[i].yTex.surface.image);
+          +    textures[i].yTex.surface.image = NULL;
+          +    textures[i].uvTex.surface.image = NULL;
+          +  }
+           }
+           @EOL@
+           static int wiiu_decoder_setup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags) {
+          @@ -87,49 +102,52 @@ static int wiiu_decoder_setup(int videoFormat, int width, int height, int redraw
+               return -1;
+             }
+           @EOL@
+          +  bool opened = false, begun = false;
+             int res = H264DECCheckMemSegmentation(decoder, H264_MEM_REQUIREMENT);
+             if (res != 0) {
+               printf("h264_wiiu: Invalid memory segmentation 0x%07X\n", res);
+          -    return -1;
+          +    goto fail;
+             }
+           @EOL@
+             res = H264DECInitParam(H264_MEM_REQUIREMENT, decoder);
+             if (res != 0) {
+               printf("h264_wiiu: Error initializing decoder 0x%07X\n", res);
+          -    return -1;
+          +    goto fail;
+             }
+           @EOL@
+             res = H264DECSetParam_FPTR_OUTPUT(decoder, frame_callback);
+             if (res != 0) {
+               printf("h264_wiiu: Error setting callback 0x%07X\n", res);
+          -    return -1;
+          +    goto fail;
+             }
+           @EOL@
+             res = H264DECSetParam_OUTPUT_PER_FRAME(decoder, 1);
+             if (res != 0) {
+               printf("h264_wiiu: Error setting OUTPUT_PER_FRAME 0x%07X\n", res);
+          -    return -1;
+          +    goto fail;
+             }
+           @EOL@
+             res = H264DECOpen(decoder);
+             if (res != 0) {
+               printf("h264_wiiu: Error opening decoder 0x%07X\n", res);
+          -    return -1;
+          +    goto fail;
+             }
+           @EOL@
+          +  opened = true;
+             res = H264DECBegin(decoder);
+             if (res != 0) {
+               printf("h264_wiiu: Error preparing decoder 0x%07X\n", res);
+          -    return -1;
+          +    goto fail;
+             }
+           @EOL@
+          +  begun = true;
+             for (int i = 0; i < NUM_BUFFERS; i++) {
+          -    createYUVTextures(&textures[i].yTex, &textures[i].uvTex, width, height);
+          +    if (!createYUVTextures(&textures[i].yTex, &textures[i].uvTex, width, height)) goto fail;
+           @EOL@
+               res = H264DECCheckMemSegmentation(textures[i].yTex.surface.image, H264_FRAME_SIZE(H264_FRAME_PITCH(width), height));
+               if (res != 0) {
+                 printf("h264_wiiu: Invalid texture memory segmentation 0x%07X\n", res);
+          -      return -1;
+          +      goto fail;
+               }
+             }
+             currentTexture = 0;
+          @@ -137,26 +155,25 @@ static int wiiu_decoder_setup(int videoFormat, int width, int height, int redraw
+             decodebuffer = memalign(H264_MEM_ALIGNMENT, DECODER_BUFFER_SIZE + 64);
+             if (decodebuffer == NULL) {
+               fprintf(stderr, "Not enough memory\n");
+          -    return -1;
+          +    goto fail;
+             }
+           @EOL@
+             return 0;
+          +
+          +fail:
+          +  // Moonlight only calls cleanup after a successful setup. Release partial
+          +  // allocations here too, or the next retry could exhaust the console heap.
+          +  if (begun) H264DECEnd(decoder);
+          +  if (opened) H264DECClose(decoder);
+          +  release_buffers();
+          +  return -1;
+           }
+           @EOL@
+           static void wiiu_decoder_cleanup() {
+             H264DECFlush(decoder);
+             H264DECEnd(decoder);
+             H264DECClose(decoder);
+          -
+          -  free(decoder);
+          -  decoder = NULL;
+          -  free(decodebuffer);
+          -  decodebuffer = NULL;
+          -
+          -  for (int i = 0; i < NUM_BUFFERS; i++) {
+          -    free(textures[i].yTex.surface.image);
+          -    textures[i].yTex.surface.image = NULL;
+          -  }
+          +  release_buffers();
+           }
+           @EOL@
+           static int wiiu_decoder_submit_decode_unit(PDECODE_UNIT decodeUnit) {
+          @@ -187,8 +204,6 @@ static int wiiu_decoder_submit_decode_unit(PDECODE_UNIT decodeUnit) {
+               return DR_NEED_IDR;
+             }
+           @EOL@
+          -  nextFrame++;
+          -
+             add_frame(tex);
+           @EOL@
+             currentTexture++;
+          END_RECONNECT_PATCH
+      - name: Apply source changes 3 of 4
+        working-directory: app
+        run: |
+          # Preserve trailing spaces in the original source when pasting into an editor.
+          sed 's/@EOL@$//' <<'END_RECONNECT_PATCH' | git apply --ignore-space-change -
+          diff --git a/src/wiiu/font.c b/src/wiiu/font.c
+          index 9c03b13..d6b43e5 100644
+          --- a/src/wiiu/font.c
+          +++ b/src/wiiu/font.c
+          @@ -2,6 +2,8 @@
+           #include "font.h"
+           @EOL@
+           #include <stdarg.h>
+          +#include <stdbool.h>
+          +#include <stdlib.h>
+           #include <string.h>
+           @EOL@
+           #include <coreinit/memory.h>
+          @@ -211,3 +213,73 @@ void Font_SetSize(uint32_t size)
+           {
+               FT_Set_Pixel_Sizes(ft_face, 0, size);
+           }
+          +
+          +// Draw over WHB's last completed TV and GamePad colour buffers. Do not touch
+          +// the decoder's textures here. They can be freed by the reconnect worker.
+          +void Font_Buffering(unsigned mode, unsigned phase)
+          +{
+          +    const int left = FONT_BUFFER_WIDTH - 560;
+          +    const int top = 54;
+          +    const int width = mode == TOAST_WAIT ? 320 : 504;
+          +    const int height = 96;
+          +    Font_Clear();
+          +    Font_SetColor(248, 251, 255, 255);
+          +    Font_SetSize(42);
+          +    Font_Printw(left + 26, top + 62, mode == TOAST_CANCEL ? L"Stopping" : L"Buffering");
+          +    if (mode != TOAST_WAIT) {
+          +        Font_SetColor(190, 211, 235, 255);
+          +        Font_SetSize(30);
+          +        Font_Printw(left + 311, top + 59, mode == TOAST_CANCEL ? L"Please wait" : L"B   Cancel");
+          +    }
+          +
+          +    // Precompose glyph edges against an opaque panel. Repeated draws then
+          +    // replace old dots cleanly without darkening the surrounding game image.
+          +    uint8_t *pixels = GX2RLockSurfaceEx(&fontTexture.surface, 0, GX2R_RESOURCE_BIND_NONE);
+          +    for (int y = 0; y < height; ++y) {
+          +        for (int x = 0; x < width; ++x) {
+          +            int dx = x < 20 ? 20 - x : (x >= width - 20 ? x - (width - 21) : 0);
+          +            int dy = y < 20 ? 20 - y : (y >= height - 20 ? y - (height - 21) : 0);
+          +            if (dx * dx + dy * dy > 400) continue;
+          +
+          +            uint8_t *p = pixels + ((top + y) * fontTexture.surface.pitch + left + x) * 4;
+          +            int alpha = p[3];
+          +            int edge = dx * dx + dy * dy >= 324 || x < 2 || x >= width - 2 ||
+          +                       y < 2 || y >= height - 2;
+          +            for (int c = 0; c < 3; ++c) {
+          +                const int bg[] = {16, 25, 43};
+          +                const int border[] = {68, 88, 116};
+          +                int base = edge ? border[c] : bg[c];
+          +                p[c] = (p[c] * alpha + base * (255 - alpha) + 127) / 255;
+          +            }
+          +            p[3] = 255;
+          +            if (mode != TOAST_WAIT && x >= 289 && x <= 290 && y >= 23 && y < 73) {
+          +                p[0] = 66; p[1] = 83; p[2] = 107;
+          +            }
+          +            if (mode == TOAST_RETRY) {
+          +                const int key = (x-321)*(x-321) + (y-48)*(y-48);
+          +                if (key >= 400 && key <= 484) {
+          +                    p[0] = 175; p[1] = 209; p[2] = 235;
+          +                }
+          +            }
+          +            for (unsigned i = 0; i < 3; ++i) {
+          +                bool lit = i == phase % 3;
+          +                dx = x - (234 + (int)i * 18);
+          +                dy = y - (lit ? 51 : 57);
+          +                if (dx * dx + dy * dy <= 30) {
+          +                    p[0] = lit ? 87 : 70;
+          +                    p[1] = lit ? 228 : 129;
+          +                    p[2] = lit ? 241 : 151;
+          +                }
+          +            }
+          +        }
+          +    }
+          +    GX2RUnlockSurfaceEx(&fontTexture.surface, 0, GX2R_RESOURCE_BIND_NONE);
+          +    WHBGfxBeginRender();
+          +    WHBGfxBeginRenderTV();
+          +    Font_Draw();
+          +    WHBGfxFinishRenderTV();
+          +    WHBGfxBeginRenderDRC();
+          +    Font_Draw();
+          +    WHBGfxFinishRenderDRC();
+          +    WHBGfxFinishRender();
+          +}
+          diff --git a/src/wiiu/font.h b/src/wiiu/font.h
+          index f191335..0ab5438 100644
+          --- a/src/wiiu/font.h
+          +++ b/src/wiiu/font.h
+          @@ -5,6 +5,7 @@
+           #endif
+           @EOL@
+           #include <stdint.h>
+          +#include <stddef.h>
+           #include <stdio.h>
+           @EOL@
+           #define GX2_CLEAR_COLOR 0.2f, 0.13f, 0.38f, 1.0f
+          @@ -19,6 +20,8 @@ void Font_Deinit(void);
+           void Font_Draw(void);
+           @EOL@
+           void Font_Draw_TVDRC(void);
+          +enum { TOAST_WAIT, TOAST_RETRY, TOAST_CANCEL };
+          +void Font_Buffering(unsigned mode, unsigned phase);
+           @EOL@
+           void Font_Clear(void);
+           @EOL@
+          diff --git a/src/wiiu/input.c b/src/wiiu/input.c
+          index d9bf0a5..691c442 100644
+          --- a/src/wiiu/input.c
+          +++ b/src/wiiu/input.c
+          @@ -29,6 +29,7 @@ static uint64_t touchDownMillis = 0;
+           #define TOUCH_HEIGHT 720
+           @EOL@
+           static int thread_running;
+          +static bool input_started;
+           static OSThread inputThread;
+           static OSAlarm inputAlarm;
+           @EOL@
+          @@ -143,7 +144,7 @@ void wiiu_input_update(void) {
+               if (vpad.trigger & VPAD_BUTTON_HOME) home_pressed[controllerNumber] = millis();
+           @EOL@
+               if (btns & VPAD_BUTTON_HOME && millis() - home_pressed[controllerNumber] > 3000) {
+          -      state = STATE_STOP_STREAM;
+          +      session_manual_stop();
+                 return;
+               }
+           @EOL@
+          @@ -197,7 +198,7 @@ void wiiu_input_update(void) {
+                     home_pressed[controllerNumber] = millis();
+           @EOL@
+                   if (btns & WPAD_PRO_BUTTON_HOME && millis() - home_pressed[controllerNumber] > 3000) {
+          -          state = STATE_STOP_STREAM;
+          +          session_manual_stop();
+                     return;
+                   }
+           @EOL@
+          @@ -242,7 +243,7 @@ void wiiu_input_update(void) {
+                     home_pressed[controllerNumber] = millis();
+           @EOL@
+                   if (btns & WPAD_CLASSIC_BUTTON_HOME && millis() - home_pressed[controllerNumber] > 3000) {
+          -          state = STATE_STOP_STREAM;
+          +          session_manual_stop();
+                     return;
+                   }
+           @EOL@
+          @@ -346,14 +347,15 @@ static void alarm_callback(OSAlarm* alarm, OSContext* ctx)
+             wiiu_input_update();
+           }
+           @EOL@
+          -static int input_thread_proc()
+          +static int input_thread_proc(int argc, const char **argv)
+           {
+             OSCreateAlarm(&inputAlarm);
+             OSSetPeriodicAlarm(&inputAlarm, 0, INPUT_UPDATE_RATE, alarm_callback);
+           @EOL@
+          -  while (thread_running) {
+          +  while (__atomic_load_n(&thread_running, __ATOMIC_ACQUIRE))
+               OSWaitAlarm(&inputAlarm);
+          -  }
+          +  OSCancelAlarm(&inputAlarm);
+          +  return 0;
+           }
+           @EOL@
+           static void thread_deallocator(OSThread *thread, void *stack)
+          @@ -379,7 +381,8 @@ void start_input_thread(void)
+               return;
+             }
+           @EOL@
+          -  thread_running = 1;
+          +  __atomic_store_n(&thread_running, 1, __ATOMIC_RELEASE);
+          +  input_started = true;
+           @EOL@
+             OSSetThreadName(&inputThread, "PadInput");
+             OSSetThreadDeallocator(&inputThread, thread_deallocator);
+          @@ -388,7 +391,9 @@ void start_input_thread(void)
+           @EOL@
+           void stop_input_thread(void)
+           {
+          -  thread_running = 0;
+          -  OSCancelAlarm(&inputAlarm);
+          +  if (!input_started) return;
+          +  // The periodic wakeup lets the owner cancel its alarm even on an early stop.
+          +  __atomic_store_n(&thread_running, 0, __ATOMIC_RELEASE);
+             OSJoinThread(&inputThread, NULL);
+          +  input_started = false;
+           }
+          diff --git a/src/wiiu/wiiu.c b/src/wiiu/wiiu.c
+          index 18a99df..e8b823c 100644
+          --- a/src/wiiu/wiiu.c
+          +++ b/src/wiiu/wiiu.c
+          @@ -26,20 +26,13 @@ static float* drcAttribs;
+           static float tvScreenSize[2];
+           static float drcScreenSize[2];
+           @EOL@
+          -uint32_t currentFrame;
+          -uint32_t nextFrame;
+          -
+           static OSFastMutex queueMutex;
+          -static yuv_texture_t* queueMessages[MAX_QUEUEMESSAGES];
+          -static uint32_t queueWriteIndex;
+          -static uint32_t queueReadIndex;
+           @EOL@
+           void wiiu_stream_init(uint32_t width, uint32_t height)
+           {
+          -  currentFrame = nextFrame = 0;
+           @EOL@
+             OSFastMutex_Init(&queueMutex, "");
+          -  queueReadIndex = queueWriteIndex = 0;
+          +  wiiu_stream_reset_queue();
+           @EOL@
+             if (!WHBGfxLoadGFDShaderGroup(&shaderGroup, 0, display_gsh)) {
+               printf("Cannot load shader\n");
+          @@ -95,57 +88,53 @@ void wiiu_stream_init(uint32_t width, uint32_t height)
+             GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, drcAttribs, ATTRIB_SIZE);
+           }
+           @EOL@
+          -void wiiu_stream_draw(void)
+          +bool wiiu_stream_draw(void)
+           {
+             yuv_texture_t* tex = get_frame();
+          -  if (tex) {
+          -    if (++currentFrame <= nextFrame - NUM_BUFFERS) {
+          -      // display thread is behind decoder, skip frame
+          -    }
+          -    else {
+          -      WHBGfxBeginRender();
+          -
+          -      // TV
+          -      WHBGfxBeginRenderTV();
+          -      WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+          -
+          -      GX2SetPixelTexture(&tex->yTex, 0);
+          -      GX2SetPixelTexture(&tex->uvTex, 1);
+          -      GX2SetPixelSampler(&screenSamp, 0);
+          -      GX2SetPixelSampler(&screenSamp, 1);
+          -
+          -      GX2SetFetchShader(&shaderGroup.fetchShader);
+          -      GX2SetVertexShader(shaderGroup.vertexShader);
+          -      GX2SetPixelShader(shaderGroup.pixelShader);
+          -
+          -      GX2SetVertexUniformReg(0, 2, tvScreenSize);
+          -      GX2SetAttribBuffer(0, ATTRIB_SIZE, ATTRIB_STRIDE, tvAttribs);
+          -      GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
+          -
+          -      WHBGfxFinishRenderTV();
+          -
+          -      // DRC
+          -      WHBGfxBeginRenderDRC();
+          -      WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+          -
+          -      GX2SetPixelTexture(&tex->yTex, 0);
+          -      GX2SetPixelTexture(&tex->uvTex, 1);
+          -      GX2SetPixelSampler(&screenSamp, 0);
+          -      GX2SetPixelSampler(&screenSamp, 1);
+          -
+          -      GX2SetFetchShader(&shaderGroup.fetchShader);
+          -      GX2SetVertexShader(shaderGroup.vertexShader);
+          -      GX2SetPixelShader(shaderGroup.pixelShader);
+          -
+          -      GX2SetVertexUniformReg(0, 2, drcScreenSize);
+          -      GX2SetAttribBuffer(0, ATTRIB_SIZE, ATTRIB_STRIDE, drcAttribs);
+          -      GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
+          -      @EOL@
+          -      WHBGfxFinishRenderDRC();
+          -
+          -      WHBGfxFinishRender();
+          -    }
+          -  }
+          +  if (!tex) return false;
+          +
+          +  WHBGfxBeginRender();
+          +
+          +  // TV
+          +  WHBGfxBeginRenderTV();
+          +  WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+          +
+          +  GX2SetPixelTexture(&tex->yTex, 0);
+          +  GX2SetPixelTexture(&tex->uvTex, 1);
+          +  GX2SetPixelSampler(&screenSamp, 0);
+          +  GX2SetPixelSampler(&screenSamp, 1);
+          +
+          +  GX2SetFetchShader(&shaderGroup.fetchShader);
+          +  GX2SetVertexShader(shaderGroup.vertexShader);
+          +  GX2SetPixelShader(shaderGroup.pixelShader);
+          +
+          +  GX2SetVertexUniformReg(0, 2, tvScreenSize);
+          +  GX2SetAttribBuffer(0, ATTRIB_SIZE, ATTRIB_STRIDE, tvAttribs);
+          +  GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
+          +
+          +  WHBGfxFinishRenderTV();
+          +
+          +  // DRC
+          +  WHBGfxBeginRenderDRC();
+          +  WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+          +
+          +  GX2SetPixelTexture(&tex->yTex, 0);
+          +  GX2SetPixelTexture(&tex->uvTex, 1);
+          +  GX2SetPixelSampler(&screenSamp, 0);
+          +  GX2SetPixelSampler(&screenSamp, 1);
+          +
+          +  GX2SetFetchShader(&shaderGroup.fetchShader);
+          +  GX2SetVertexShader(shaderGroup.vertexShader);
+          +  GX2SetPixelShader(shaderGroup.pixelShader);
+          +
+          +  GX2SetVertexUniformReg(0, 2, drcScreenSize);
+          +  GX2SetAttribBuffer(0, ATTRIB_SIZE, ATTRIB_STRIDE, drcAttribs);
+          +  GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
+          +
+          +  WHBGfxFinishRenderDRC();
+          +
+          +  WHBGfxFinishRender();
+          +  return true;
+           }
+           @EOL@
+           void wiiu_stream_fini(void)
+          @@ -156,36 +145,37 @@ void wiiu_stream_fini(void)
+             WHBGfxFreeShaderGroup(&shaderGroup);
+           }
+           @EOL@
+          -void* get_frame(void)
+          +// Only the newest frame is useful. Never keep a decoder pointer after teardown.
+          +static yuv_texture_t *latest;
+          +
+          +void wiiu_stream_reset_queue(void)
+           {
+             OSFastMutex_Lock(&queueMutex);
+          +  latest = NULL;
+          +  OSFastMutex_Unlock(&queueMutex);
+          +}
+           @EOL@
+          -  uint32_t elements_in = queueWriteIndex - queueReadIndex;
+          -  if(elements_in == 0) {
+          -    OSFastMutex_Unlock(&queueMutex);
+          -    return NULL; // framequeue is empty
+          -  }
+          -
+          -  uint32_t i = (queueReadIndex)++ & (MAX_QUEUEMESSAGES - 1);
+          -  yuv_texture_t* message = queueMessages[i];
+          +bool wiiu_stream_has_frame(void)
+          +{
+          +  OSFastMutex_Lock(&queueMutex);
+          +  bool ready = latest != NULL;
+          +  OSFastMutex_Unlock(&queueMutex);
+          +  return ready;
+          +}
+           @EOL@
+          +void* get_frame(void)
+          +{
+          +  OSFastMutex_Lock(&queueMutex);
+          +  yuv_texture_t* result = latest;
+          +  latest = NULL;
+             OSFastMutex_Unlock(&queueMutex);
+          -  return message;
+          +  return result;
+           }
+           @EOL@
+           void add_frame(yuv_texture_t* msg)
+           {
+             OSFastMutex_Lock(&queueMutex);
+          -
+          -  uint32_t elements_in = queueWriteIndex - queueReadIndex;
+          -  if (elements_in == MAX_QUEUEMESSAGES) {
+          -    OSFastMutex_Unlock(&queueMutex);
+          -    return; // framequeue is full
+          -  }
+          -
+          -  uint32_t i = (queueWriteIndex)++ & (MAX_QUEUEMESSAGES - 1);
+          -  queueMessages[i] = msg;
+          -
+          +  latest = msg;
+             OSFastMutex_Unlock(&queueMutex);
+           }
+           @EOL@
+          diff --git a/src/wiiu/wiiu.h b/src/wiiu/wiiu.h
+          index b68c599..d875f7a 100644
+          --- a/src/wiiu/wiiu.h
+          +++ b/src/wiiu/wiiu.h
+          @@ -4,7 +4,7 @@
+           #define _GNU_SOURCE
+           #endif
+           @EOL@
+          -#define VERSION_STRING "v1.6"
+          +#define VERSION_STRING "v1.6 + Reconnect"
+           @EOL@
+           enum {
+             STATE_INVALID,
+          @@ -31,12 +31,16 @@ extern char message_buffer[1024];
+           #define FRAME_BUFFER 12
+           @EOL@
+           void wiiu_stream_init(uint32_t width, uint32_t height);
+          -void wiiu_stream_draw(void);
+          +bool wiiu_stream_draw(void);
+          +void wiiu_stream_reset_queue(void);
+          +bool wiiu_stream_has_frame(void);
+          +void session_manual_stop(void);
+          +void session_terminated(int code);
+          +void describe_termination(int code);
+           void wiiu_stream_fini(void);
+           void wiiu_setup_renderstate(void);
+           @EOL@
+           #define NUM_BUFFERS 2
+          -#define MAX_QUEUEMESSAGES 16
+           @EOL@
+           typedef struct {
+             GX2Texture yTex;
+          @@ -46,8 +50,6 @@ typedef struct {
+           void* get_frame(void);
+           void add_frame(yuv_texture_t* msg);
+           @EOL@
+          -extern uint32_t nextFrame;
+          -
+           extern AUDIO_RENDERER_CALLBACKS audio_callbacks_wiiu;
+           extern DECODER_RENDERER_CALLBACKS decoder_callbacks_wiiu;
+           @EOL@
+          diff --git a/tests/run.sh b/tests/run.sh
+          new file mode 100755
+          index 0000000..738ad7f
+          --- /dev/null
+          +++ b/tests/run.sh
+          @@ -0,0 +1,12 @@
+          +#!/bin/sh
+          +set -eu
+          +cd "$(dirname "$0")/.."
+          +work=$(mktemp -d)
+          +trap 'rm -rf "$work"' EXIT
+          +cc=${CC:-cc}
+          +flags="-std=gnu11 -D_GNU_SOURCE -D__WIIU__ -Itests/shim -Isrc -Ilibgamestream -Ithird_party/moonlight-common-c/src -Wall -Wextra -Werror -Wno-unused-parameter -g -pthread ${CFLAGS:-}"
+          +$cc $flags -Dmain=wiiu_main -c src/main.c -o "$work/main.o"
+          +$cc $flags -o "$work/session-tests" tests/test.c src/recovery.c src/_connection.c "$work/main.o"
+          +"$work/session-tests"
+          +$cc $flags -o "$work/xml-tests" tests/test_xml.c libgamestream/xml.c libgamestream/set_error.c -lexpat
+          +"$work/xml-tests"
+          diff --git a/tests/shim/SDL2/SDL.h b/tests/shim/SDL2/SDL.h
+          new file mode 100644
+          index 0000000..42572e3
+          --- /dev/null
+          +++ b/tests/shim/SDL2/SDL.h
+          @@ -0,0 +1,4 @@
+          +#pragma once
+          +#define SDL_INIT_AUDIO 16
+          +int SDL_InitSubSystem(int);
+          +void SDL_QuitSubSystem(int);
+          diff --git a/tests/shim/coreinit/thread.h b/tests/shim/coreinit/thread.h
+          new file mode 100644
+          index 0000000..55415f7
+          --- /dev/null
+          +++ b/tests/shim/coreinit/thread.h
+          @@ -0,0 +1,17 @@
+          +#pragma once
+          +#include <pthread.h>
+          +#include <stdint.h>
+          +#define OS_THREAD_ATTRIB_AFFINITY_ANY 7
+          +typedef int (*Entry)(int, const char **);
+          +typedef struct {
+          +  Entry entry;
+          +  char *arg;
+          +  int done, result;
+          +  pthread_t id;
+          +} OSThread;
+          +void OSSleepTicks(uint64_t ticks);
+          +int OSCreateThread(OSThread *,Entry,int,char *,void *,uint32_t,int,int);
+          +void OSSetThreadName(OSThread *, const char *);
+          +void OSResumeThread(OSThread *);
+          +int OSIsThreadTerminated(OSThread *);
+          +int OSJoinThread(OSThread *, int *);
+          diff --git a/tests/shim/coreinit/time.h b/tests/shim/coreinit/time.h
+          new file mode 100644
+          index 0000000..7f452ee
+          --- /dev/null
+          +++ b/tests/shim/coreinit/time.h
+          @@ -0,0 +1,5 @@
+          +#pragma once
+          +#include <stdint.h>
+          +uint64_t OSGetSystemTime(void);
+          +#define OSTicksToMilliseconds(n) (n)
+          +#define OSMillisecondsToTicks(n) (n)
+          diff --git a/tests/shim/gx2/texture.h b/tests/shim/gx2/texture.h
+          new file mode 100644
+          index 0000000..48084d6
+          --- /dev/null
+          +++ b/tests/shim/gx2/texture.h
+          @@ -0,0 +1,2 @@
+          +#pragma once
+          +typedef struct { int unused; } GX2Texture;
+          diff --git a/tests/shim/vpad/input.h b/tests/shim/vpad/input.h
+          new file mode 100644
+          index 0000000..aaab74b
+          --- /dev/null
+          +++ b/tests/shim/vpad/input.h
+          @@ -0,0 +1,3 @@
+          +#pragma once
+          +#define VPAD_BUTTON_A 1
+          +#define VPAD_BUTTON_B 2
+          diff --git a/tests/shim/whb/gfx.h b/tests/shim/whb/gfx.h
+          new file mode 100644
+          index 0000000..37fe14a
+          --- /dev/null
+          +++ b/tests/shim/whb/gfx.h
+          @@ -0,0 +1,3 @@
+          +#pragma once
+          +void WHBGfxInit(void);
+          +void WHBGfxShutdown(void);
+          END_RECONNECT_PATCH
+      - name: Apply source changes 4 of 4
+        working-directory: app
+        run: |
+          # Preserve trailing spaces in the original source when pasting into an editor.
+          sed 's/@EOL@$//' <<'END_RECONNECT_PATCH' | git apply --ignore-space-change -
+          diff --git a/tests/test.c b/tests/test.c
+          new file mode 100644
+          index 0000000..ebe9cc0
+          --- /dev/null
+          +++ b/tests/test.c
+          @@ -0,0 +1,207 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Production recovery.c, _connection.c and main.c run against a simulated
+          +// GamePad and Sunshine host. Timers are accelerated 100x.
+          +#include "recovery.h"
+          +#include "connection.h"
+          +#include "wiiu/wiiu.h"
+          +#include <assert.h>
+          +#include <coreinit/thread.h>
+          +#include <coreinit/time.h>
+          +#include <vpad/input.h>
+          +#include <errors.h>
+          +#include <stdlib.h>
+          +#include <string.h>
+          +#include <time.h>
+          +#include <unistd.h>
+          +
+          +extern int autostream;
+          +int wiiu_main(int argc, char **argv);
+          +static int tests, active, queued, stops, joins, menus, cancels, tries, starts, quits;
+          +static int outages, no_frame, changed, pair_lost, bad_handshake;
+          +static int abort_retries, exit_request, fail_worker, idle, stop_on_handshake, start_failed;
+          +static int show_cancel, interrupt_calls, during_connect, did_cancel, cancel_at_connect;
+          +static int last_timeout, idle_game, integrated, polls, waits, video, pad;
+          +static int phase_count;
+          +static unsigned previous_phase;
+          +
+          +uint64_t OSGetSystemTime(void) {
+          +  struct timespec ts;
+          +  clock_gettime(CLOCK_MONOTONIC, &ts);
+          +  return ts.tv_sec * 100000ULL + ts.tv_nsec/10000;
+          +}
+          +void OSSleepTicks(uint64_t ticks) { usleep(ticks * 10); }
+          +int OSCreateThread(OSThread *t, Entry e, int n, char *a, void *s, uint32_t z, int p, int f) {
+          +  assert(s && z && !n && f == 7);
+          +  t->entry=e; t->arg=a; t->done=0;
+          +  return !fail_worker;
+          +}
+          +void OSSetThreadName(OSThread *t, const char *s) {}
+          +static void *runner(void *ptr) {
+          +  OSThread *t=ptr;
+          +  t->result = t->entry(0,(const char **)t->arg);
+          +  __atomic_store_n(&t->done,1,__ATOMIC_RELEASE);
+          +  return NULL;
+          +}
+          +void OSResumeThread(OSThread *t) { assert(pthread_create(&t->id,NULL,runner,t)==0); }
+          +int OSIsThreadTerminated(OSThread *t) { return __atomic_load_n(&t->done,__ATOMIC_ACQUIRE); }
+          +int OSJoinThread(OSThread *t, int *out) {
+          +  assert(pthread_join(t->id,NULL)==0); joins++;
+          +  *out=t->result; return 1;
+          +}
+          +int gs_get_status(GS_CLIENT client, PSERVER_DATA s, const char *a, bool u) {
+          +  if (integrated && starts==0) { s->paired=true; return 0; }
+          +  assert(!active && !queued && last_timeout==3);
+          +  tries++;
+          +  if (tries<=outages) return GS_IO_ERROR;
+          +  s->paired=!pair_lost;
+          +  s->currentGame=changed ? 32 : (idle ? 0 : 17);
+          +  return GS_OK;
+          +}
+          +int gs_applist(GS_CLIENT c, const SERVER_DATA *s, PAPP_LIST *l) {
+          +  *l = calloc(1,sizeof(APP_LIST));
+          +  (*l)->id=17;
+          +  (*l)->name=strdup(idle_game?"Game":"Desktop");
+          +  return GS_OK;
+          +}
+          +int gs_start_app(GS_CLIENT c, PSERVER_DATA s, PSTREAM_CONFIGURATION cfg,
+          +                 int id, bool g, bool so, bool audio, int mask, bool retry) {
+          +  assert(!active && id==17 && mask==1);
+          +  starts++;
+          +  if (retry) assert(tries>0 && !queued);
+          +  if (retry && start_failed-- > 0) return GS_IO_ERROR;
+          +  return 0;
+          +}
+          +void gs_set_timeout(GS_CLIENT c, int s) { last_timeout=s; }
+          +int gs_quit_app(GS_CLIENT c, PSERVER_DATA s) { quits++; return 0; }
+          +int LiStartConnection(PSERVER_INFORMATION s, PSTREAM_CONFIGURATION cfg,
+          +   PCONNECTION_LISTENER_CALLBACKS c, PDECODER_RENDERER_CALLBACKS d,
+          +   PAUDIO_RENDERER_CALLBACKS a, void *v, int flags, void *ac, int af) {
+          +  assert(!active && c->connectionTerminated);
+          +  if (starts>1 && bad_handshake-- > 0) return -1;
+          +  if (starts>1 && cancel_at_connect) {
+          +    __atomic_store_n(&during_connect,1,__ATOMIC_RELEASE);
+          +    for (int n=0;n<3000 && !__atomic_load_n(&interrupt_calls,__ATOMIC_ACQUIRE);n++) usleep(100);
+          +    assert(interrupt_calls); return -1;
+          +  }
+          +  active=1;
+          +  queued=starts==1 || !no_frame;
+          +  if (starts>1 && stop_on_handshake) c->connectionTerminated(0);
+          +  return 0;
+          +}
+          +void LiStopConnection(void) { assert(active); active=0; stops++; }
+          +void LiInterruptConnection(void) { __atomic_store_n(&interrupt_calls,1,__ATOMIC_RELEASE); }
+          +void wiiu_stream_reset_queue(void) { queued=0; }
+          +bool wiiu_stream_has_frame(void) { return queued; }
+          +int wiiu_proc_running(void) { return !exit_request && ++polls<5000000; }
+          +uint32_t wiiu_input_num_controllers(void) { return 1; }
+          +uint32_t wiiu_input_buttons_triggered(void) {
+          +  if (!did_cancel && (abort_retries || __atomic_load_n(&during_connect,__ATOMIC_ACQUIRE))) {
+          +    did_cancel=1; return VPAD_BUTTON_B;
+          +  }
+          +  return 0;
+          +}
+          +void Font_Buffering(unsigned mode, unsigned phase) {
+          +  if (mode==TOAST_WAIT) waits++;
+          +  if (mode==TOAST_CANCEL) show_cancel++;
+          +  if (phase!=previous_phase) phase_count++;
+          +  previous_phase=phase;
+          +  menus++;
+          +}
+          +AUDIO_RENDERER_CALLBACKS audio_callbacks_wiiu;
+          +DECODER_RENDERER_CALLBACKS decoder_callbacks_wiiu;
+          +static CONFIGURATION cfg;
+          +static SERVER_DATA server;
+          +static unsigned attempts;
+          +static void reset(void) {
+          +  assert(!active && !queued);
+          +  quits=starts=tries=stops=joins=menus=cancels=attempts=outages=0;
+          +  no_frame=changed=pair_lost=bad_handshake=abort_retries=exit_request=0;
+          +  fail_worker=idle=stop_on_handshake=start_failed=show_cancel=interrupt_calls=0;
+          +  during_connect=did_cancel=cancel_at_connect=idle_game=integrated=polls=waits=video=pad=0;
+          +  phase_count=0;
+          +  cfg=(CONFIGURATION){.app="Desktop",.quitappafter=true};
+          +  server=(SERVER_DATA){.paired=true};
+          +}
+          +static int drop(int err, int manual_stop) {
+          +  assert(session_begin(NULL,&server,&cfg));
+          +  if (manual_stop) session_manual_stop();
+          +  connection_callbacks.connectionTerminated(err);
+          +  assert(session_stopped());
+          +  int r=session_finish(NULL,&server,&cfg,&attempts);
+          +  assert(active==(r==SESSION_RESUMED));
+          +  if (r==SESSION_RESUMED) {
+          +    assert(queued && !session_stopped() && !is_error);
+          +    session_close();
+          +  }
+          +  assert(!queued);
+          +  assert(!quits || manual_stop);
+          +  tests++;
+          +  return r;
+          +}
+          +
+          +// Menu and input stubs for the end-to-end main loop test.
+          +int SDL_InitSubSystem(int s){return 0;} void SDL_QuitSubSystem(int s){}
+          +void wiiu_proc_init(void){} void wiiu_proc_shutdown(void){}
+          +void wiiu_proc_set_home_enabled(int e){}
+          +void WHBGfxInit(void){} void WHBGfxShutdown(void){}
+          +void Font_Init(void){} void Font_Deinit(void){} void Font_Clear(void){}
+          +void Font_SetColor(uint8_t r,uint8_t g,uint8_t b,uint8_t a){}
+          +void Font_SetSize(uint32_t n){} void Font_Draw_TVDRC(void){}
+          +void Font_Print(uint32_t x,uint32_t y,const char *s){}
+          +void Font_Printf(uint32_t x,uint32_t y,const char *s,...){}
+          +void wiiu_setup_renderstate(void){} void wiiu_net_init(void){}
+          +void wiiu_net_shutdown(void){} void wiiu_input_init(void){}
+          +void wiiu_stream_init(uint32_t w,uint32_t h){} void wiiu_stream_fini(void){}
+          +void config_parse(int n, char **a, PCONFIGURATION c) {
+          +  *c=cfg; c->address="example.invalid"; autostream=1;
+          +}
+          +bool config_file_parse(char *f, PCONFIGURATION c){return true;}
+          +GS_CLIENT gs_new(const char *k){return (GS_CLIENT)&cfg;}
+          +int gs_get_error(const char **s){return GS_FAILED;}
+          +int gs_conf_init(const char *k){return GS_OK;}
+          +const char *gs_get_error_message(void){return "";}
+          +int gs_pair(GS_CLIENT c, PSERVER_DATA s, const char *p){abort();}
+          +void gs_clear_status(PSERVER_DATA s){}
+          +void gs_destroy(GS_CLIENT c){}
+          +void start_input_thread(void){assert(!pad && active); pad=1;}
+          +void stop_input_thread(void){assert(pad && active); pad=0;}
+          +bool wiiu_stream_draw(void) {
+          +  assert(active && pad);
+          +  if (video==0) {video++; return true;}
+          +  if (video==1 && waits<2) {OSSleepTicks(50); return false;}
+          +  if (video==1) {video++; connection_callbacks.connectionTerminated(5); return false;}
+          +  assert(queued && starts==2); video++; session_manual_stop();
+          +  exit_request=1;
+          +  return true;
+          +}
+          +
+          +int main(void) {
+          +  int codes[]={-1,5,-100,-101};
+          +  for (unsigned i=0;i<4;i++) {
+          +    reset(); outages=1;
+          +    assert(drop(codes[i],0)==SESSION_RESUMED && tries==2 && joins==1 && phase_count>=2);
+          +  }
+          +  int end_codes[]={0,-102,-103,-104,34};
+          +  for (unsigned i=0;i<5;i++) {
+          +    reset(); assert(drop(end_codes[i],0)==SESSION_MENU && !tries && !menus);
+          +  }
+          +  reset(); assert(drop(5,1)==SESSION_MENU && !tries && quits==1);
+          +  reset(); abort_retries=1; assert(drop(-1,0)==SESSION_MENU && !tries && did_cancel && !is_error);
+          +  reset(); exit_request=1; assert(drop(5,0)==SESSION_EXIT && !tries && joins==1);
+          +  reset(); fail_worker=1; assert(drop(5,0)==SESSION_MENU && !tries && !joins);
+          +  reset(); changed=1; assert(drop(5,0)==SESSION_MENU && starts==1);
+          +  reset(); pair_lost=1; assert(drop(5,0)==SESSION_MENU && starts==1 && is_error);
+          +  reset(); idle=1; assert(drop(5,0)==SESSION_RESUMED && starts==2);
+          +  reset(); idle=idle_game=1; cfg.app="Game"; assert(drop(5,0)==SESSION_MENU && starts==1);
+          +  reset(); stop_on_handshake=1; assert(drop(-1,0)==SESSION_MENU && tries==1 && !is_error);
+          +  reset(); start_failed=1; bad_handshake=1; assert(drop(-1,0)==SESSION_RESUMED && tries==3);
+          +  reset(); outages=100; assert(drop(-1,0)==SESSION_MENU && tries==RETRY_LIMIT && is_error);
+          +  reset(); attempts=RETRY_LIMIT-1; no_frame=1;
+          +  assert(drop(5,0)==SESSION_MENU && tries==1 && stops==2 && is_error);
+          +  reset(); attempts=RETRY_LIMIT; assert(drop(-1,0)==SESSION_MENU && !tries);
+          +  reset(); cancel_at_connect=1; assert(drop(5,0)==SESSION_MENU && interrupt_calls && !is_error);
+          +  reset(); integrated=1; assert(wiiu_main(0,NULL)==0);
+          +  assert(video==3 && waits>=2 && !pad && !active && !queued && joins==1 && starts==2);
+          +  tests++;
+          +  printf("PASS  %d simulated sessions, including real main loop and worker thread\n", tests);
+          +}
+          diff --git a/tests/test_xml.c b/tests/test_xml.c
+          new file mode 100644
+          index 0000000..6825f88
+          --- /dev/null
+          +++ b/tests/test_xml.c
+          @@ -0,0 +1,21 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +#include <assert.h>
+          +#include <stdio.h>
+          +#include <stdlib.h>
+          +#include <string.h>
+          +#include "xml.h"
+          +int main(void) {
+          +  char *text="<root><App><ID>17</ID><AppTitle>Desktop</AppTitle></App><App><AppTitle>Game</AppTitle><ID>3</ID></App><App><ID>19</ID><AppTitle>Third &amp; Last</AppTitle></App></root>";
+          +  for(int n=0; n<1000; n++) {
+          +    PAPP_LIST list = NULL;
+          +    assert(xml_applist(text,strlen(text),&list)==0);
+          +    assert(list && list->id==19 && !strcmp(list->name,"Third & Last"));
+          +    assert(list->next && list->next->id==3 && !strcmp(list->next->name,"Game"));
+          +    assert(list->next->next && list->next->next->id==17 && !strcmp(list->next->next->name,"Desktop"));
+          +    while (list) {
+          +      PAPP_LIST next = list->next;
+          +      free(list->name); free(list); list=next;
+          +    }
+          +  }
+          +  puts("PASS  1000 application lists");
+          +}
+          END_RECONNECT_PATCH
+      - name: Exercise dropped connections and cancellations
+        working-directory: app
+        run: |
+          if ! test -f /usr/include/expat.h; then
+            sudo apt-get update
+            sudo apt-get install -y libexpat1-dev
+          fi
+          sh tests/run.sh
+      - name: Compile the Wii U application
+        run: |
+          set -eu
+          image=garyodernichts/moonlightbuilder:latest
+          if ! docker pull "$image"; then
+            image=moonlight-reconnect-local:1.6
+            docker build -t "$image" - < app/Dockerfile
+          fi
+          mkdir output
+          docker run --rm --network none -v "$PWD/app:/project:ro" -v "$PWD/output:/output" "$image" sh /project/build-output.sh
+          test -s output/wiiu/apps/moonlight-reconnect/moonlight-reconnect.wuhb
+      - name: Save the Aroma app and optional RPX
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Moonlight-Reconnect-Aroma
+          path: output/
+          if-no-files-found: error
